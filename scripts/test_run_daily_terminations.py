@@ -142,7 +142,8 @@ class DailyTests(unittest.TestCase):
         self.assertNotIn('/review/', '\n'.join(self.messages[:-1]))
         self.assertEqual(report['review_request'], 'sent')
         self.assertIn('separate Slack review card', self.messages[-1])
-        self.assertNotIn('Run workflow', self.messages[-1])
+        self.assertIn('click *Run workflow*', self.messages[-1])
+        self.assertIn('Paste the release above, keep `website-release`, fill in `approved_by` and `reason`, and leave `dry_run` checked.', self.messages[-1].splitlines())
         request, = self.requests
         self.assertEqual(request.full_url, 'https://ops.example.org/v1/reviews')
         self.assertEqual(request.method, 'POST')

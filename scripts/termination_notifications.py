@@ -80,17 +80,13 @@ def candidate_ready(release_id, *, uploaded, reference_match=False, comparison='
             preview_link(release_id),
             review_link,
         ], release_id)
-    instructions = [review_status]
-    if review_request != 'sent':
-        instructions.extend([
-            f'Once approved, open {workflow_link()} and click *Run workflow*.',
-            'Paste the release above, keep `website-release`, fill in `approved_by` and `reason`, and leave `dry_run` checked.',
-        ])
     return notice('info', 'NIH and NSF candidate ready for review', [
         '*Review the preview.* Check the data dates, grant totals and map coverage. Check the GitHub run for warnings.',
         preview_link(release_id),
         review_link,
-        *instructions,
+        review_status,
+        f'Once approved, open {workflow_link()} and click *Run workflow*.',
+        'Paste the release above, keep `website-release`, fill in `approved_by` and `reason`, and leave `dry_run` checked.',
         selection,
     ], release_id)
 
