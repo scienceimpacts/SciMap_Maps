@@ -86,7 +86,11 @@ def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time
             detail = f'Review service returned HTTP {error.code}'
             if code in ('invalid_preview_url', 'invalid_comparison_url', 'conflict', 'slack_post_failed'):
                 detail += f' ({code})'
-            elif error.code == 403 and not isinstance(payload, dict):
+            elif error.code == 403 and isinstance(payload, dict):
+                cf_code = payload.get('error_code')
+                if payload.get('cloudflare_error') is True and type(cf_code) is int and 1000 <= cf_code <= 1999:
+                    detail += f' (Cloudflare Error {cf_code})'
+            elif error.code == 403:
                 match = re.search(rb'(?:\bError\s+(?:code\s+)?|class="cf-error-code">\s*)(1[0-9]{3})\b', raw, re.I)
                 if match:
                     detail += f' (Cloudflare Error {match[1].decode("ascii")})'

@@ -25,10 +25,14 @@ class ReviewDeliveryTests(unittest.TestCase):
         self.assertEqual(first.get_header('User-agent'),
                          'scimap-daily-terminations/1.0 (+https://github.com/scienceimpacts/SciMap_Maps)')
 
-    def test_forbidden_reports_only_the_cloudflare_code_for_non_json(self):
+    def test_forbidden_reports_only_the_cloudflare_code(self):
         for body, suffix in (
             (b'Error 1010: Access denied, private data', ' (Cloudflare Error 1010)'),
             (b'<span class="cf-error-code">1010</span> private data', ' (Cloudflare Error 1010)'),
+            (b'{"type":"https://developers.cloudflare.com/support/troubleshooting/http-status-codes/'
+             b'cloudflare-1xxx-errors/error-1010/","title":"Error 1010: Access denied","status":403,'
+             b'"detail":"private data","error_code":1010,"cloudflare_error":true}', ' (Cloudflare Error 1010)'),
+            (b'{"error_code":1010,"detail":"private data"}', ''),
             (b'{"error":"forbidden","detail":"Error 1010: private data"}', ''),
             (b'Forbidden: private data', ''),
         ):
