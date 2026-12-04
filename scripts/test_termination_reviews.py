@@ -22,6 +22,23 @@ class ReviewDeliveryTests(unittest.TestCase):
         first, second, third = (call.args[0] for call in opener.call_args_list)
         self.assertEqual(first.data, second.data)
         self.assertEqual(first.data, third.data)
+        self.assertEqual(first.get_header('User-agent'),
+                         'scimap-daily-terminations/1.0 (+https://github.com/scienceimpacts/SciMap_Maps)')
+
+    def test_forbidden_reports_only_the_cloudflare_code_for_non_json(self):
+        for body, suffix in (
+            (b'Error 1010: Access denied, private data', ' (Cloudflare Error 1010)'),
+            (b'<span class="cf-error-code">1010</span> private data', ' (Cloudflare Error 1010)'),
+            (b'{"error":"forbidden","detail":"Error 1010: private data"}', ''),
+            (b'Forbidden: private data', ''),
+        ):
+            with self.subTest(body=body):
+                refusal = HTTPError('https://ops.example.org/v1/reviews', 403, '', {}, io.BytesIO(body))
+                opener = Mock(side_effect=refusal)
+                with self.assertRaises(reviews.ReviewRequestError) as error:
+                    reviews.send(MANIFEST, RECEIPT, environ=CONFIG, opener=opener)
+                self.assertEqual(str(error.exception), 'Review service returned HTTP 403' + suffix)
+                opener.assert_called_once()
 
     def test_never_retries_conflict_or_logs_response_text(self):
         refusal = HTTPError('https://ops.example.org/v1/reviews', 409, '', {},
