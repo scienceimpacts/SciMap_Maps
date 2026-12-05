@@ -334,7 +334,7 @@ python scripts/run_daily_terminations.py \
   --output /new/replay-directory
 ```
 
-Add `--publish` only when R2 credentials are intentionally present and a new release id should be uploaded. Add `--notify` only when the Slack webhook should receive the result. Repeat with a new output directory.
+Add `--publish` only when R2 credentials are intentionally present and a new release id should be uploaded. Add `--notify` only when the Slack webhook should receive failure alerts and, without `--publish`, the test-build notice; a successful publish posts nothing to the webhook. Repeat with a new output directory.
 
 ## Acceptance checklist
 
