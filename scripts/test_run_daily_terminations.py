@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
+import daily_termination_acceptance as acceptance
 import run_daily_terminations as daily
 
 
@@ -75,7 +76,7 @@ class DailyTests(unittest.TestCase):
                 'R2_SECRET_ACCESS_KEY': 'test-secret',
                 'R2_ENDPOINT': 'https://example.invalid',
             }
-        publish_env.update(SCIMAP_OPERATIONS_URL='', SCIMAP_REVIEW_API_TOKEN='')
+        publish_env.update(SCIMAP_OPERATIONS_URL='', SCIMAP_REVIEW_API_TOKEN='', SCIMAP_REVIEW_CARDS_ENABLED='true')
         publish_env.update(review_config if review_config is not None else {
             'SCIMAP_OPERATIONS_URL': 'https://ops.example.org', 'SCIMAP_REVIEW_API_TOKEN': 'test-review-token',
         })
@@ -214,6 +215,20 @@ class DailyTests(unittest.TestCase):
                 self.assertEqual(self.messages, [])
                 request, = self.requests
                 self.assertNotIn('comparisonUrl', json.loads(request.data))
+
+    def test_review_cards_require_explicit_opt_in_even_with_credentials(self):
+        for value in ('', 'false', 'TRUE', ' true '):
+            with self.subTest(value=value):
+                calls, _, report = self.exercise(review_config={
+                    'SCIMAP_OPERATIONS_URL': 'https://ops.example.org',
+                    'SCIMAP_REVIEW_API_TOKEN': 'test-review-token',
+                    'SCIMAP_REVIEW_CARDS_ENABLED': value,
+                })
+                self.assertEqual(calls[-1][0], 'latest')
+                self.assertEqual(report['status'], 'passed')
+                self.assertEqual(report['review_request'], 'skipped_disabled')
+                self.assertEqual(self.requests, [])
+                self.assertEqual(self.messages, [])
 
     def test_review_skips_when_either_setting_missing(self):
         for config in ({'SCIMAP_OPERATIONS_URL': 'https://ops.example.org'},
@@ -402,7 +417,58 @@ class DailyTests(unittest.TestCase):
         self.assertIn('stopped while preparing or uploading the candidate', message)
         self.assertIn('The public website selection stayed the same.', message)
 
-    def test_workflow_pins_aws_publisher_and_keeps_gates(self):
+    def test_workflow_accepts_candidate_environment_bindings_and_gates(self):
+        checks = acceptance.workflow_checks(acceptance.WORKFLOW.read_text(), '')
+        for name in ('r2_env', 'r2_endpoint_pin', 'review_gate', 'schedule_gate', 'runtime_gate',
+                     'diagnostics_retention', 'publish_default_off'):
+            with self.subTest(name=name):
+                self.assertEqual(checks[name]['status'], 'passed', checks[name]['detail'])
+
+    def test_workflow_rejects_one_misbound_r2_consumer(self):
+        text = acceptance.WORKFLOW.read_text()
+        for step_name, key, wrong_binding in (
+            ('Fetch approved commuter inputs', 'R2_ACCESS_KEY_ID', '${{ secrets.R2_RECEIPTS_ACCESS_KEY_ID }}'),
+            ('Run daily candidate pipeline', 'R2_SECRET_ACCESS_KEY', '${{ vars.R2_SECRET_ACCESS_KEY }}'),
+            ('Retain full diagnostics in private records', 'R2_ENDPOINT', 'https://hard-coded.example.org'),
+        ):
+            with self.subTest(step=step_name):
+                workflow = acceptance.load_workflow(text)
+                step = next(step for step in workflow['jobs']['candidate']['steps'] if step.get('name') == step_name)
+                step['env'][key] = wrong_binding
+                checks = acceptance.workflow_checks(json.dumps(workflow), '')
+                self.assertEqual(checks['r2_env']['status'], 'failed')
+
+    def test_workflow_checks_reject_unenforced_gates(self):
+        def mutated(job, step_key, change):
+            workflow = acceptance.load_workflow(acceptance.WORKFLOW.read_text())
+            step = next(step for step in workflow['jobs'][job]['steps'] if step_key in (step.get('id'), step.get('name')))
+            change(step)
+            return acceptance.workflow_checks(json.dumps(workflow), '')
+
+        def replace_run(old, new):
+            def change(step):
+                self.assertIn(old, step['run'])
+                step['run'] = step['run'].replace(old, new)
+            return change
+
+        for check, job, step_key, change in (
+            ('runtime_gate', 'preflight', 'Require operations acceptance before a hosted run',
+             replace_run('test "$READY" = true', 'true')),
+            ('publish_default_off', 'candidate', 'daily',
+             replace_run('flags=()', 'flags=(--publish)')),
+            ('diagnostics_retention', 'candidate', acceptance.DIAGNOSTICS_STEP,
+             replace_run('python3 scripts/retain_daily_diagnostics.py', '# python3 scripts/retain_daily_diagnostics.py')),
+            ('diagnostics_retention', 'candidate', acceptance.DIAGNOSTICS_STEP,
+             lambda step: step.update({'if': 'success()'})),
+            ('r2_endpoint_pin', 'candidate', 'r2_endpoint',
+             replace_run('test "$R2_ENDPOINT" =', 'test -n "$R2_ENDPOINT" || test "$R2_ENDPOINT" =')),
+            ('r2_endpoint_pin', 'candidate', 'r2_endpoint',
+             lambda step: step.update({'continue-on-error': True})),
+        ):
+            with self.subTest(check=check, step=step_key):
+                self.assertEqual(mutated(job, step_key, change)[check]['status'], 'failed')
+
+    def test_workflow_pins_aws_publisher(self):
         root = Path(__file__).resolve().parents[1]
         text = root.joinpath('.github/workflows/daily-terminations.yml').read_text()
         for path in ('scripts/install_daily_toolchain.sh', 'scripts/daily_termination_acceptance.py'):
@@ -410,15 +476,7 @@ class DailyTests(unittest.TestCase):
         self.assertNotIn('rclone', text.lower())
         self.assertIn('ref: 9c138a1c69db053a6492606fb70d1b43191a5cbb', text)
         self.assertNotIn('dd191eb', text)
-        self.assertIn('R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}', text)
-        self.assertIn('R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}', text)
-        self.assertIn('R2_ENDPOINT: https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com', text)
-        self.assertIn("vars.SCIMAP_DAILY_ENABLED == 'true'", text)
-        self.assertIn('vars.SCIMAP_RUNTIME_READY', text)
         self.assertIn('aws --version', text)
-        self.assertIn('default: false', text)
-        self.assertIn("PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}", text)
-        self.assertIn('if [ "$PUBLISH" = true ]; then flags+=(--publish); fi', text)
         self.assertIn('Historical replay: never advance latest-validated', text)
         self.assertEqual(text.count('runs-on: ubuntu-latest'), 3)
         self.assertNotIn('self-hosted', text)
@@ -426,7 +484,6 @@ class DailyTests(unittest.TestCase):
         self.assertIn('failure() || cancelled()', text)
         self.assertIn("needs.candidate.outputs.slack_reported != 'true'", text)
         self.assertNotIn('website-release', text)
-        self.assertNotIn('SCIMAP_INPUT_ROOT', text)
         self.assertNotIn('scimap-data', text)
         self.assertIn('timeout-minutes: 180', text)
         self.assertIn('actions: write', text)
@@ -443,8 +500,6 @@ class DailyTests(unittest.TestCase):
         self.assertEqual([line.strip() for line in artifact.splitlines() if line.strip().startswith('path:')], [
             'path: ${{ runner.temp }}/termination-${{ github.run_id }}-${{ github.run_attempt }}/release/inputs/scientific-run.json',
         ])
-        self.assertIn('if: always() && steps.inputs.outcome && steps.inputs.outcome != \'skipped\'', workflow)
-        self.assertIn('run: python3 scripts/retain_daily_diagnostics.py', workflow)
         for stage in ('inputs', 'candidate'):
             self.assertIn(f'> "$RUNNER_TEMP/daily-{stage}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.log" 2>&1', workflow)
 

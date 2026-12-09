@@ -15,6 +15,8 @@ from urllib.error import HTTPError
 
 import select_published_termination_release as selection
 
+# The approved production endpoint recorded in docs/daily-terminations-runbook.md.
+PRODUCTION_ENDPOINT = 'https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com'
 
 class SelectionTests(unittest.TestCase):
     def setUp(self):
@@ -27,14 +29,25 @@ class SelectionTests(unittest.TestCase):
                                           f'--output={self.root / "audit"}', '--approved-by=Operator', '--reason=Review'])
 
     def test_receipts_use_an_exact_private_key(self):
-        with patch.object(selection, 'aws_s3') as aws:
+        credentials = {'R2_ACCESS_KEY_ID': 'writer', 'R2_SECRET_ACCESS_KEY': 'writer-secret',
+                       'R2_RECEIPTS_ACCESS_KEY_ID': 'reader', 'R2_RECEIPTS_SECRET_ACCESS_KEY': 'reader-secret',
+                       'R2_ENDPOINT': PRODUCTION_ENDPOINT}
+        with patch.dict(os.environ, credentials, clear=True), patch.object(selection.subprocess, 'run',
+                return_value=subprocess.CompletedProcess([], 0, '{}', '')) as aws:
             self.assertEqual(selection.receipt_for('release-B', '1234', self.root), self.receipt)
-            aws.assert_called_once_with('get-object', 'scimap-private-inputs', '--key',
-                                        'records/releases/release-B/upload-record.json', self.receipt, credential_prefix='R2_', endpoint=None)
+            command, child = aws.call_args.args[0], aws.call_args.kwargs['env']
+            self.assertEqual(command[2:5], ['get-object', '--bucket', 'scimap-private-inputs'])
+            self.assertEqual(command[-3:], ['--key', 'records/releases/release-B/upload-record.json', str(self.receipt)])
+            self.assertEqual((child['AWS_ACCESS_KEY_ID'], child['AWS_SECRET_ACCESS_KEY']), ('reader', 'reader-secret'))
             with self.assertRaisesRegex(ValueError, 'does not match'):
                 selection.receipt_for('other', '', self.root)
             with self.assertRaisesRegex(ValueError, 'Invalid release ID'):
                 selection.receipt_for('../release-B', '', self.root)
+            del os.environ['R2_RECEIPTS_ACCESS_KEY_ID']
+            aws.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, 'R2_RECEIPTS_ACCESS_KEY_ID'):
+                selection.receipt_for('release-B', '1234', self.root)
+            aws.assert_not_called()
 
     def test_legacy_download_is_only_used_for_a_missing_receipt(self):
         def download(command, **kwargs):
@@ -63,6 +76,18 @@ class SelectionTests(unittest.TestCase):
                                         '^R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and R2_ENDPOINT are required$'):
                 selection.aws_s3('get-object', 'scimap-private-inputs', '--key', 'receipt')
             aws.assert_not_called()
+
+    def test_production_refuses_another_r2_endpoint_before_any_request(self):
+        credentials = {'R2_ACCESS_KEY_ID': 'writer', 'R2_SECRET_ACCESS_KEY': 'writer-secret',
+                       'R2_RECEIPTS_ACCESS_KEY_ID': 'reader', 'R2_RECEIPTS_SECRET_ACCESS_KEY': 'reader-secret'}
+        for endpoint in ('https://example.invalid', PRODUCTION_ENDPOINT + '.example.org'):
+            with self.subTest(endpoint=endpoint), patch.dict(os.environ, credentials | {'R2_ENDPOINT': endpoint}, clear=True), \
+                 patch.object(selection.subprocess, 'run') as aws:
+                with self.assertRaisesRegex(RuntimeError, 'R2_ENDPOINT does not match the selector target'):
+                    selection.receipt_for('release-B', '', self.root)
+                with self.assertRaisesRegex(RuntimeError, 'R2_ENDPOINT does not match the selector target'):
+                    selection.selector_transport('lsf', 'r2:scimap-data/terminations/', '--max-depth', '1')
+                aws.assert_not_called()
 
     def test_missing_object_detection_and_no_automatic_put_retries(self):
         with patch.dict(os.environ, {'R2_ACCESS_KEY_ID': 'access', 'R2_SECRET_ACCESS_KEY': 'secret',
@@ -131,7 +156,7 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(uploaded, [audit_bytes])
                 aws.assert_called_once_with('put-object', 'scimap-private-inputs', '--key',
                                             'records/selections/website-release/123-2.json', '--body', record,
-                                            '--content-type', 'application/json', '--if-none-match', '*', credential_prefix='R2_', endpoint=None)
+                                            '--content-type', 'application/json', '--if-none-match', '*', credential_prefix='R2_RECEIPTS_', endpoint=PRODUCTION_ENDPOINT)
             else:
                 self.assertFalse(record.exists())
                 aws.assert_not_called()
@@ -169,7 +194,7 @@ class SelectionTests(unittest.TestCase):
                                          '--header-upload', 'Cache-Control: no-cache', '--header-upload', 'Content-Type: application/json')
             aws.assert_called_once_with('put-object', 'scimap-data', '--key', 'terminations/website-release.json',
                                         '--body', self.receipt, '--content-type', 'application/json', '--cache-control', 'no-cache',
-                                        credential_prefix='R2_', endpoint=None)
+                                        credential_prefix='R2_', endpoint=PRODUCTION_ENDPOINT)
 
 
 MANIFEST = 'a' * 64
@@ -177,7 +202,9 @@ TOKEN = 'synthetic-executor-token'
 REQUEST = 'pub-0001'
 ENV = {'GITHUB_RUN_ID': '9001', 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SERVER_URL': 'https://github.com',
        'GITHUB_REPOSITORY': 'owner/repo', 'SCIMAP_OPERATIONS_URL': 'https://ops.example.org',
-       'PUBLISH_EXECUTOR_TOKEN': TOKEN}
+       'PUBLISH_EXECUTOR_TOKEN': TOKEN, 'R2_ENDPOINT': PRODUCTION_ENDPOINT,
+       'R2_ACCESS_KEY_ID': 'writer', 'R2_SECRET_ACCESS_KEY': 'writer-secret',
+       'R2_RECEIPTS_ACCESS_KEY_ID': 'receipt', 'R2_RECEIPTS_SECRET_ACCESS_KEY': 'receipt-secret'}
 GRANT = {'authorized': True, 'request': {'id': REQUEST, 'releaseId': 'release-B', 'manifestSha256': MANIFEST},
          'approvedBy': 'SCIMaP Slack approval', 'reason': f'scimap-operations publish request {REQUEST}'}
 
@@ -446,14 +473,20 @@ class SlackPublishRequestTests(unittest.TestCase):
         self.assertEqual(self.outcomes(), ['selected'] * 3)
 
     def test_unrecorded_result_fails_the_run_after_a_verified_selection(self):
-        for reply in [(409, {'error': 'not_executing'}), (503, {'error': 'readback_unavailable'}), OSError('down')]:
+        for reply in [(200, {'state': 'unconfirmed'}), (200, {}), (409, {'error': 'not_executing'}),
+                      (503, {'error': 'readback_unavailable'}), OSError('down')]:
             with self.subTest(reply=reply):
                 self.setUp()
                 self.operations.replies['result'] = [reply]
                 message = self.publish(error='Publish result was not recorded')
                 self.assertEqual(len([event for event in self.public_writes() if event[2].endswith('website-release.json')]), 1)
-                self.assertEqual(len(self.outcomes()), 1 if reply == (409, {'error': 'not_executing'}) else 3)
+                attempts = 3 if isinstance(reply, OSError) or reply[0] == 503 else 1
+                self.assertEqual(self.outcomes(), ['selected'] * attempts)
                 self.assertIn('needs attention', message)
+                self.assertIn('verified the selection and saved its record', message)
+                self.assertIn('scimap-operations did not confirm the Slack publish', message)
+                self.assertNotIn('failed while saving its record', message)
+                self.assertIn('Wait before retrying', message)
                 self.assertIn('reconcile the request with the Worker and pointer and selection-record.json', self.output)
 
     def test_an_unreadable_selection_record_is_reported_as_unconfirmed(self):
@@ -548,10 +581,18 @@ class SlackPublishRequestTests(unittest.TestCase):
                 self.publish(self.args(extra), error='publish request ID|lowercase hex')
                 self.assertEqual(self.events, [])
 
+    def test_missing_production_slack_storage_settings_do_not_call_back(self):
+        for name in ('R2_ENDPOINT', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY',
+                     'R2_RECEIPTS_ACCESS_KEY_ID', 'R2_RECEIPTS_SECRET_ACCESS_KEY'):
+            with self.subTest(name=name):
+                self.publish(env={**ENV, name: ''}, error=name)
+                self.assertEqual(self.events, [])
+
     def test_manual_runs_ignore_the_operations_service(self):
         args = selection.parse_args(['--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}',
                                      '--approved-by=Operator', '--reason=Review', '--apply'])
-        self.publish(args, env={k: v for k, v in ENV.items() if k.startswith('GITHUB_')})
+        message = self.publish(args, env={k: v for k, v in ENV.items() if k.startswith(('GITHUB_', 'R2_'))})
+        self.assertNotIn('needs attention', message)
         self.assertEqual(self.operations.calls, [])
         pointer = json.loads(self.store.objects[('scimap-data', 'terminations/website-release.json')])
         self.assertEqual((pointer['approved_by'], pointer['reason']), ('Operator', 'Review'))

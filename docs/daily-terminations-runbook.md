@@ -2,8 +2,9 @@
 
 The workflow is `.github/workflows/daily-terminations.yml`. It runs on a
 GitHub-hosted `ubuntu-latest` runner. No self-hosted runner is registered or
-required. It is safe to merge before secrets exist. The schedule stays off
-until `SCIMAP_DAILY_ENABLED=true`. A manual candidate run stays off until
+required. Complete the [GitHub configuration cutover](#who-sets-the-github-configuration)
+before merging the workflow changes. The schedule stays off until
+`SCIMAP_DAILY_ENABLED=true`. A manual candidate run stays off until
 `SCIMAP_RUNTIME_READY=true`. Candidate publication stays off unless the run is scheduled
 or the manual `publish` input is true. This document does not enable either
 flag and does not create GitHub secrets or variables.
@@ -57,16 +58,28 @@ A repository admin sets these on the `scimap-candidates` environment of
 `scienceimpacts/SciMap_Maps`, except the repository variables. Do not put
 the values in the repository. This change does not set them.
 
+Before merging, set `R2_ENDPOINT` and `SCIMAP_OPERATIONS_URL` in both GitHub
+environments and add the separate `R2_RECEIPTS_*` key pair to
+`scimap-candidates`. Verify its existing `R2_ACCESS_KEY_ID` and
+`R2_SECRET_ACCESS_KEY` remain available: a manual `publish=false` run still
+needs them and `R2_ENDPOINT` to fetch the private county input. Copy the
+[staging secrets to their new names](staging-termination-publish.md#enablement-prerequisites)
+before merge. Keep the old staging secret names and the repository-level
+`SCIMAP_OPERATIONS_URL` until the cutover is complete and runs using the old
+workflow have drained. Leave `SCIMAP_REVIEW_CARDS_ENABLED` unset or `false`.
+
 | Name | Kind | Who sets it | Purpose |
 | --- | --- | --- | --- |
 | `R2_ACCESS_KEY_ID` | Environment secret | Repository admin | R2 access key for the county input, private release records, and publication/selection in `scimap-data`. See access requirements below. |
 | `R2_SECRET_ACCESS_KEY` | Environment secret | Repository admin | R2 secret key for that same access key. |
 | `SCIMAP_ALERT_WEBHOOK_URL` | Environment secret | Repository admin | Slack incoming webhook for `#scimap-alerts`. Required for failure alerts. |
-| `R2_ENDPOINT` | Workflow env, not a secret | Already pinned in the workflow | `https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com` |
+| `R2_RECEIPTS_ACCESS_KEY_ID` / `R2_RECEIPTS_SECRET_ACCESS_KEY` | Environment secrets | Repository admin | Separate selector key pair for reading durable receipts and retaining selection audits in `scimap-private-inputs`. |
+| `R2_ENDPOINT` | Environment variable | Repository admin | `https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com`. The daily job and the production selector refuse any other value before their first R2 request. |
 | `SCIMAP_RUNTIME_READY` | Repository variable | Operations owner, after the team accepts GitHub-hosted runs | Must be `true` or every run fails preflight. |
 | `SCIMAP_DAILY_ENABLED` | Repository variable | Operations owner, after this acceptance and team sign-off | Must be `true` before the 13:15 UTC schedule can start. Leave unset until then. |
-| `SCIMAP_OPERATIONS_URL` | Repository variable | Operations owner, when Slack reviews or Slack Publish is enabled | HTTPS origin of the scimap-operations service, for example `https://ops.example.org` with no path. Shared by the daily review sender and Slack Publish. |
-| `SCIMAP_REVIEW_API_TOKEN` | Environment secret | Repository admin, when daily Slack reviews are enabled | Same value as the Worker’s `REVIEW_API_TOKEN`, not its `PUBLISH_EXECUTOR_TOKEN`. Leave unset until review delivery is authorized. |
+| `SCIMAP_OPERATIONS_URL` | Environment variable | Operations owner | Bare HTTPS origin of the production approval Worker. Shared by the daily review sender and Slack Publish. |
+| `SCIMAP_REVIEW_CARDS_ENABLED` | Environment variable | Operations owner, only after review delivery is authorized | Defaults off. Only the exact value `true` enables cards. |
+| `SCIMAP_REVIEW_API_TOKEN` | Environment secret | Repository admin | Same value as the Worker’s `REVIEW_API_TOKEN`, not its `PUBLISH_EXECUTOR_TOKEN`. Provision only after the opt-in is live on `main`; the token does not enable cards by itself. |
 | `PUBLISH_EXECUTOR_TOKEN` | Environment secret | Repository admin, when Slack Publish is enabled | Same value as the scimap-operations `PUBLISH_EXECUTOR_TOKEN`. Only runs with a `publish_request_id` receive it. Leave unset until then. |
 
 There is no runner registration step. Preflight and the candidate job both use
@@ -153,10 +166,10 @@ To rehearse Slack approval and website selection for an uploaded release, follow
    and `scienceimpacts.org` (comma-separated hostnames, no schemes or paths).
    The first host serves the exact candidate preview; the second serves
    `/review/<release-id>` when the manifest has a matching `review_summary`.
-2. Once review delivery is authorized, set the repository variable
-   `SCIMAP_OPERATIONS_URL` and the `scimap-candidates` environment secret
-   `SCIMAP_REVIEW_API_TOKEN`. If either is unset, the daily run logs a skip
-   and sends no review notification.
+2. In `scimap-candidates` configure the `SCIMAP_OPERATIONS_URL` variable and
+   `SCIMAP_REVIEW_API_TOKEN` secret. Leave `SCIMAP_REVIEW_CARDS_ENABLED` unset or
+   `false` until delivery is authorized, then set it to `true`. With cards off
+   or either setting missing, the daily run skips cards without disabling alerts.
 
 Only a non-historical candidate that passed upload verification, private
 receipt retention and `latest-validated` selection triggers a request. The
@@ -213,11 +226,13 @@ These two legacy receipts were verified in the following runs:
 | `2026-11-24-daily-20261124T162915Z-02777460` | `45436300310` |
 | `2026-11-24-daily-20261124T194615Z-59d0ad1c` | `45472389609` |
 
-The existing `scimap-candidates` R2 key must have `GetObject`/`PutObject` on
-`scimap-private-inputs/records/*` in addition to its county input read access
-and `ListBucket`, `GetObject`, and `PutObject` access for publication/selection
-in `scimap-data`. The key must be able to distinguish a missing private record
-from denied access; the workflow does not fall back on a permissions error.
+The `scimap-candidates` selector uses `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`
+for `ListBucket`, `GetObject` and `PutObject` in `scimap-data`, and the separate
+`R2_RECEIPTS_*` key pair to read `scimap-private-inputs/records/releases/*` and
+write `scimap-private-inputs/records/selections/*`. The workflow falls back to
+an authorized legacy artifact only for a missing receipt, not denied access.
+The daily job still uses its existing R2 key for the approved county input,
+candidate upload, private receipts and diagnostics.
 
 A red run does not imply the old pointer is still live. An `unconfirmed`
 record means the pointer write started but verification did not finish. A
@@ -238,8 +253,9 @@ above.
 With a `publish_request_id`, the run refuses unless it applies
 `website-release` with no `approved_by`, `reason` or `legacy_run_id`, and the
 durable receipt's `manifest_sha256` equals `expected_manifest_sha256`. A Slack
-dry run is refused without contacting the Worker or accessing storage. The
-public pointer records `approved_by: SCIMaP Slack approval` and
+dry run is refused without contacting the Worker or accessing storage. A
+Slack Publish run also refuses to contact either if `R2_ENDPOINT` or either R2
+credential pair is missing. The public pointer records `approved_by: SCIMaP Slack approval` and
 `reason: scimap-operations publish request <id>`, never Slack user IDs or free
 text. After verifying the receipt and public manifest and reading the current
 pointer, the selector asks
@@ -250,7 +266,8 @@ no history or pointer is written to `scimap-data`. After the selector
 finishes or fails, the run reports `selected`,
 `failed_before_write` or `unconfirmed` to `/result`, and the service reads
 the public pointer itself before it records the request as published. The
-token is only sent to that HTTPS origin, never through a redirect or proxy,
+run succeeds only if the Worker returns `published`; HTTP 200 by itself is
+not confirmation. The token is only sent to that HTTPS origin, never through a redirect or proxy,
 and is not printed.
 
 A failed Slack Publish run is never retried by re-running it: the service
@@ -359,7 +376,8 @@ agree a staging window. The requesting captain is the sole test approver for
 that drill; production approvers are unchanged. This follow-up did
 not run the live checks.
 
-Dry-run now, from this repository:
+Dry-run now, from this repository, with Ruby (including its YAML standard
+library) on `PATH` for the workflow checks:
 
 ```sh
 python scripts/daily_termination_acceptance.py --dry-run --evidence /tmp/daily-acceptance.json
